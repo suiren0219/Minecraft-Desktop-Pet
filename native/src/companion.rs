@@ -607,9 +607,7 @@ fn call_llm(prompt: &str) -> Result<String, String> {
     }
 }
 
-/// 剥思考过程 / 表情标签 / 分隔线，只留最后那句要念的话。
-fn strip_tag_block(text: &str, open_prefix: &str, close_prefix: &str) -> String {
-    let mut out = text.to_string();
+fn strip_tag_block(out: &mut String, open_prefix: &str, close_prefix: &str) {
     loop {
         let Some(i) = out.find(open_prefix) else { break; };
         let Some(j) = out[i..].find(close_prefix) else { break; };
@@ -619,32 +617,38 @@ fn strip_tag_block(text: &str, open_prefix: &str, close_prefix: &str) -> String 
         let end = close_abs + gt + 1;
         out.replace_range(i..end, "");
     }
-    out
 }
 
+/// 剥思考过程 / 表情标签 / 分隔线，只留最后那句要念的话。
 fn clean_reply(text: &str) -> String {
     let mut t = text.to_string();
-    // 思考标签有三种形态：<think:xxx>…</think:xxx>、<think>…</think>、🤔 思考块
-    t = strip_tag_block(&t, "<think", "</think");
-    t = strip_tag_block(&t, "<pc_reaction_expression>", "</pc_reaction_expression>");
-    if let Some(i) = t.find("<pc_reaction_expression>") {
-        if let Some(j) = t[i..].find("</pc_reaction_expression>") {
-            let end = i + j + "</pc_reaction_expression>".len();
-            t.replace_range(i..end, "");
-        }
-    }
-    if let Some(i) = t.find("🤔") {
-        // 思考块以分隔线结束；取最后一段
-        let tail = &t[i..];
-        let seg = tail.rsplit("────").next().unwrap_or(tail);
-        t = seg.to_string();
-    }
-    let lines: Vec<&str> = t
+    strip_tag_block(&mut t, "<think", "</think");
+    strip_tag_block(&mut t, "<pc_reaction_expression>", "</pc_reaction_expression>");
+    let reply = match t.find('🤔') {
+        Some(i) => t[i..].rsplit("────").next().unwrap_or_default(),
+        None => t.as_str(),
+    };
+    reply
         .lines()
+        .rev()
         .map(|l| l.trim().trim_matches(['─', '-', ' ']))
-        .filter(|l| !l.is_empty() && *l != "────")
-        .collect();
-    lines.last().unwrap_or(&"").to_string()
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn feed_preview(event: &serde_json::Value) -> Option<String> {
+    let text = event.get("text")?.as_str()?;
+    if text.is_empty() {
+        return None;
+    }
+    let sender = event.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+    // 精度按 Unicode 字符限制正文，不截断发送者，也不先复制整条消息。
+    Some(if sender.is_empty() {
+        format!("{text:.100}")
+    } else {
+        format!("{sender}: {text:.100}")
+    })
 }
 
 /// 信息流轮询：每 2.5s 拉一次增量消息，转成气泡事件。
@@ -674,18 +678,8 @@ fn feed_loop(feed_base: String, key: String) {
                             if seq <= since {
                                 continue;
                             }
-                            let sender = e.get("sender").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            let text = e.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            let text: String = text.chars().take(100).collect();
-                            if text.is_empty() {
-                                continue;
-                            }
+                            let Some(shown) = feed_preview(e) else { continue; };
                             LAST_SEQ.store(seq, Ordering::Relaxed);
-                            let shown = if sender.is_empty() {
-                                text
-                            } else {
-                                format!("{sender}: {text}")
-                            };
                             bridge::log(&format!("feed: {shown}"));
                             bridge::push_event("msg".into(), shown, 0.);
                         }
@@ -697,5 +691,30 @@ fn feed_loop(feed_base: String, key: String) {
             }
         }
         std::thread::sleep(Duration::from_millis(2500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_preview_limits_only_the_text_by_unicode_characters() {
+        for event in [json!({}), json!({"text": null}), json!({"text": ""})] {
+            assert_eq!(feed_preview(&event), None);
+        }
+        let text = "中🌍".repeat(50);
+        assert_eq!(feed_preview(&json!({"text": text})), Some(text.clone()));
+        let event = json!({"text": format!("{text}多余"), "sender": "小明"});
+        assert_eq!(feed_preview(&event), Some(format!("小明: {text}")));
+    }
+
+    #[test]
+    fn reply_uses_last_nonempty_line_after_removing_tags() {
+        assert_eq!(clean_reply("\n-\n────"), "");
+        assert_eq!(clean_reply("<think:1>略</think:1>答<pc_reaction_expression>笑</pc_reaction_expression>案"), "答案");
+        assert_eq!(clean_reply("🤔略────前文\r\n --最后一行-- \n────\n"), "");
+        assert_eq!(clean_reply("🤔略────前文\r\n --最后一行-- \n-\n"), "最后一行");
+        assert_eq!(clean_reply("未闭合<think>"), "未闭合<think>");
     }
 }
